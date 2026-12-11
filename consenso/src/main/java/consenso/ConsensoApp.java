@@ -48,9 +48,11 @@ public class ConsensoApp {
 
         int nodeId = Integer.parseInt(nodeIdEnv.trim());
         Map<Integer, String> peers = parsePeers(peersEnv);
+        boolean byzantine = Boolean.parseBoolean(
+                System.getenv("BYZANTINE") == null ? "false" : System.getenv("BYZANTINE").trim());
 
         BullyEngine engine = new BullyEngine(nodeId, peers);
-        VotingEngine voting = new VotingEngine(nodeId, peers, engine);
+        VotingEngine voting = new VotingEngine(nodeId, peers, engine, byzantine);
 
         HttpServer server = HttpServer.create(new InetSocketAddress(PORT), 0);
         server.setExecutor(Executors.newFixedThreadPool(8));
@@ -76,6 +78,15 @@ public class ConsensoApp {
         server.createContext("/consenso/rondas", exchange -> {
             if ("GET".equalsIgnoreCase(exchange.getRequestMethod())) {
                 send(exchange, 200, voting.onRondas());
+            } else {
+                send(exchange, 405, Map.of("error", "method_not_allowed"));
+            }
+        });
+        server.createContext("/consenso/modo", exchange -> {
+            if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+                send(exchange, 200, voting.onModoPost(readBody(exchange)));
+            } else if ("GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                send(exchange, 200, voting.onModoGet());
             } else {
                 send(exchange, 405, Map.of("error", "method_not_allowed"));
             }
@@ -111,7 +122,9 @@ public class ConsensoApp {
 
         server.createContext("/estado", exchange -> {
             if ("GET".equalsIgnoreCase(exchange.getRequestMethod())) {
-                send(exchange, 200, engine.status());
+                Map<String, Object> st = engine.status();
+                st.put("bizantino", voting.isBizantino());
+                send(exchange, 200, st);
             } else {
                 send(exchange, 405, Map.of("error", "method_not_allowed"));
             }

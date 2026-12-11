@@ -66,16 +66,19 @@ public class VotingEngine {
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition votosCompletos = lock.newCondition();
 
+    private volatile boolean bizantino; // se puede cambiar en caliente vía POST /consenso/modo
+
     private final AtomicInteger roundCounter = new AtomicInteger(0); // número de ronda sólo lo incrementa el coordinador
     // vistas: ronda -> (from -> voto). Cada nodo guarda los votos que recibe.
     private final Map<Integer, Map<Integer, String>> vistas = new TreeMap<>();
     // rondas que este nodo decidió como coordinador (últimas 20)
     private final List<Map<String, Object>> historialRondas = new ArrayList<>();
 
-    public VotingEngine(int nodeId, Map<Integer, String> peers, BullyEngine bully) {
+    public VotingEngine(int nodeId, Map<Integer, String> peers, BullyEngine bully, boolean bizantino) {
         this.nodeId = nodeId;
         this.peers = Collections.unmodifiableMap(new TreeMap<>(peers));
         this.bully = bully;
+        this.bizantino = bizantino;
         this.http = HttpClient.newBuilder()
                 .connectTimeout(java.time.Duration.ofSeconds(1))
                 .build();
@@ -179,7 +182,8 @@ public class VotingEngine {
         }
         Map<String, String> votosStrings = new TreeMap<>();
         copia.forEach((k, v) -> votosStrings.put(String.valueOf(k), v));
-        return Map.of("node_id", nodeId, "ronda", ronda, "votos", votosStrings);
+        return Map.of("node_id", nodeId, "ronda", ronda, "votos", votosStrings,
+                "decision_local", decisionLocal(copia));
     }
 
     /** GET /consenso/rondas -> lista de las últimas 20 rondas decididas por este nodo como coordinador. */
@@ -190,6 +194,30 @@ public class VotingEngine {
         } finally {
             lock.unlock();
         }
+    }
+
+    /** GET /consenso/modo -> {"node_id": N, "bizantino": ...} */
+    public Map<String, Object> onModoGet() {
+        return Map.of("node_id", nodeId, "bizantino", isBizantino());
+    }
+
+    /** POST /consenso/modo body {"bizantino": true|false} -> {"node_id": N, "bizantino": ...} */
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> onModoPost(Map<String, Object> body) {
+        boolean b = Boolean.parseBoolean(String.valueOf(body.getOrDefault("bizantino", false)));
+        setBizantino(b);
+        log("consenso.modo_cambiado", "node_id", nodeId, "bizantino", b);
+        return Map.of("node_id", nodeId, "bizantino", b);
+    }
+
+    /** Devuelve si este nodo está en modo bizantino (cambiable en caliente). */
+    public boolean isBizantino() {
+        return bizantino;
+    }
+
+    /** Activa o desactiva el modo bizantino en caliente. */
+    public void setBizantino(boolean bizantino) {
+        this.bizantino = bizantino;
     }
 
     /* ------------------------------------------------------------------ */
@@ -253,14 +281,26 @@ public class VotingEngine {
             decision = "SIN_CONSENSO";
         }
 
-        // Pide a cada nodo su vista y la guarda junto al resultado.
+        // Pide a cada nodo su vista y la guarda junto al resultado. También consulta el
+        // modo bizantino de cada nodo (solo para el informe de la ronda).
         Map<Integer, Map<String, Object>> vistasNodos = new TreeMap<>();
+        Map<Integer, Boolean> modosNodos = new TreeMap<>();
         boolean consistente = true;
         Map<String, String> referencia = null;
+
+        for (Integer id : peers.keySet()) {
+            modosNodos.put(id, id == nodeId ? isBizantino() : fetchModo(id));
+        }
+
         for (Integer id : peers.keySet()) {
             Map<String, Object> vista;
             if (id == nodeId) {
-                vista = vistaMap(nodeId, ronda, votosRecibidos);
+                Map<String, Object> v = new LinkedHashMap<>();
+                v.put("node_id", nodeId);
+                v.put("ronda", ronda);
+                v.put("votos", votosRecibidos);
+                v.put("decision_local", decisionLocal(votosRecibidos));
+                vista = v;
             } else {
                 vista = fetchVista(id, ronda);
             }
@@ -275,6 +315,87 @@ public class VotingEngine {
 
         long duracionMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
 
+        // Decisiones locales de cada nodo.
+        Map<String, String> decisionesLocales = new TreeMap<>();
+        for (Integer id : peers.keySet()) {
+            Object dl = vistasNodos.get(id).get("decision_local");
+            decisionesLocales.put(String.valueOf(id), dl == null ? "SIN_CONSENSO" : String.valueOf(dl));
+        }
+
+        // Nodos reportados como bizantinos (solo para el informe).
+        List<Integer> bizantinos = new ArrayList<>();
+        for (Integer id : peers.keySet()) {
+            if (modosNodos.get(id)) {
+                bizantinos.add(id);
+            }
+        }
+        Collections.sort(bizantinos);
+
+        // Consenso de honestos: todos los nodos NO bizantinos con la misma decision_local
+        // y que no sea SIN_CONSENSO.
+        boolean consensoHonestos = false;
+        String refHonesto = null;
+        boolean okHonesto = true;
+        for (Integer id : peers.keySet()) {
+            if (modosNodos.get(id)) {
+                continue; // saltar bizantinos
+            }
+            String dl = decisionesLocales.get(String.valueOf(id));
+            if ("SIN_CONSENSO".equals(dl)) {
+                okHonesto = false;
+                break;
+            }
+            if (refHonesto == null) {
+                refHonesto = dl;
+            } else if (!refHonesto.equals(dl)) {
+                okHonesto = false;
+                break;
+            }
+        }
+        if (okHonesto && refHonesto != null) {
+            consensoHonestos = true;
+        }
+
+        // Emisores contradictorios: para cada emisor X, mira qué voto de X reporta cada
+        // vista (voto que X le envió a ese destino). Si hay más de un valor distinto, X
+        // es contradictorio. Esto se calcula solo con las vistas, sin usar la lista de
+        // bizantinos.
+        List<Integer> contradictorios = new ArrayList<>();
+        Map<Integer, Map<String, List<Integer>>> votosPorEmisor = new TreeMap<>();
+        for (Integer x : peers.keySet()) {
+            Map<String, List<Integer>> porValor = new TreeMap<>();
+            for (Integer d : peers.keySet()) {
+                Map<String, String> votos = (Map<String, String>) vistasNodos.get(d).get("votos");
+                String vx = votos.get(String.valueOf(x));
+                if (vx == null) {
+                    continue;
+                }
+                porValor.computeIfAbsent(vx, k -> new ArrayList<>()).add(d);
+            }
+            if (porValor.size() > 1) {
+                contradictorios.add(x);
+                votosPorEmisor.put(x, porValor);
+            }
+        }
+        Collections.sort(contradictorios);
+
+        // Frases de inconsistencia, una por emisor contradictorio.
+        List<String> inconsistencias = new ArrayList<>();
+        for (Integer x : contradictorios) {
+            Map<String, List<Integer>> porValor = votosPorEmisor.get(x);
+            StringBuilder sb = new StringBuilder("El nodo ").append(x)
+                    .append(" envió votos contradictorios: ");
+            boolean first = true;
+            for (Map.Entry<String, List<Integer>> e : porValor.entrySet()) {
+                if (!first) {
+                    sb.append(" y ");
+                }
+                first = false;
+                sb.append(e.getKey()).append(" a ").append(listaIds(e.getValue()));
+            }
+            inconsistencias.add(sb.toString());
+        }
+
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("ronda", ronda);
         result.put("coordinador", nodeId);
@@ -285,10 +406,16 @@ public class VotingEngine {
         result.put("decision", decision);
         result.put("vistas", vistasNodos);
         result.put("consistente", consistente);
+        result.put("bizantinos", bizantinos);
+        result.put("decisiones_locales", decisionesLocales);
+        result.put("consenso_honestos", consensoHonestos);
+        result.put("emisores_contradictorios", contradictorios);
+        result.put("inconsistencias", inconsistencias);
         result.put("duracion_ms", duracionMs);
 
         log("consenso.decision", "ronda", ronda, "conteo", conteo, "decision", decision,
-                "consistente", consistente);
+                "decisiones_locales", decisionesLocales, "consenso_honestos", consensoHonestos,
+                "emisores_contradictorios", contradictorios, "consistente", consistente);
 
         // Guarda en el historial de este nodo como coordinador (últimas 20).
         lock.lock();
@@ -331,11 +458,15 @@ public class VotingEngine {
 
     /**
      * Devuelve el voto que se enviará realmente al nodo {@code destino}.
-     * Parte 2: sólo devuelve el voto honesto. En la Parte 3 este método se modificará para que
-     * los nodos bizantinos envíen votos distintos según el destino (mentir/omitir); se deja
-     * separado y con este comentario a propósito.
+     * Parte 2: sólo devuelve el voto honesto. Parte 3: si este nodo es bizantino,
+     * ignora el voto honesto y envía "SI" a los destinos con id par y "NO" a los destinos
+     * con id impar, de modo que distintos nodos reciben votos contradictorios de un mismo
+     * emisor bizantino. El método se deja separado y comentado a propósito.
      */
     private String votoPara(int destino, String votoHonesto) {
+        if (isBizantino()) {
+            return (destino % 2 == 0) ? "SI" : "NO";
+        }
         return votoHonesto;
     }
 
@@ -376,7 +507,7 @@ public class VotingEngine {
                     .timeout(java.time.Duration.ofSeconds(1))
                     .build();
             http.send(req, HttpResponse.BodyHandlers.ofString());
-            log("consenso.voto_enviado", "ronda", ronda, "destino", destino, "voto", voto);
+            log("consenso.voto_enviado", "ronda", ronda, "destino", destino, "voto", voto, "bizantino", isBizantino());
         } catch (Exception ignored) {
         }
     }
@@ -416,6 +547,61 @@ public class VotingEngine {
 
     private Map<String, Object> vistaMap(int id, int ronda, Map<String, String> votos) {
         return Map.of("node_id", id, "ronda", ronda, "votos", votos);
+    }
+
+    /** Consulta GET /consenso/modo de un nodo remoto; para sí mismo usa el estado local. */
+    private boolean fetchModo(int id) {
+        if (id == nodeId) {
+            return isBizantino();
+        }
+        String url = peers.get(id);
+        if (url == null) {
+            return false;
+        }
+        try {
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(URI.create(url + "/consenso/modo"))
+                    .GET()
+                    .timeout(java.time.Duration.ofSeconds(1))
+                    .build();
+            HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString());
+            Map<String, Object> m = MAPPER.readValue(resp.body(), Map.class);
+            return Boolean.parseBoolean(String.valueOf(m.getOrDefault("bizantino", false)));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Decision local de un nodo a partir de los votos que tiene guardados (mapa String->String). */
+    private String decisionLocal(Map<?, String> votos) {
+        int si = 0, no = 0;
+        for (String v : votos.values()) {
+            if ("SI".equals(v)) {
+                si++;
+            } else if ("NO".equals(v)) {
+                no++;
+            }
+        }
+        if (si >= QUORUM) {
+            return "APROBADA";
+        }
+        if (no >= QUORUM) {
+            return "RECHAZADA";
+        }
+        return "SIN_CONSENSO";
+    }
+
+    /** Formatea una lista de ids como [1, 2, 3]. */
+    private String listaIds(List<Integer> ids) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < ids.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(ids.get(i));
+        }
+        sb.append("]");
+        return sb.toString();
     }
 
     private Map<String, Integer> conteoVotos(Map<String, String> votos) {
