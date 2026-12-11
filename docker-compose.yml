@@ -205,6 +205,58 @@ services:
     depends_on: [gateway]
     networks: [newsproject-net]
 
+  # ------------------------------------------------------------------
+  # Consenso: elección de coordinador con el algoritmo Bully (fase 1 de
+  # tolerancia a fallas bizantinas). Cuatro nodos independientes que se
+  # eligen coordinador entre ellos; en esta fase no dependen de RabbitMQ.
+  # Puertos publicados 9101..9104 -> interno 8090 para ver /estado desde
+  # el navegador. Comunicación entre nodos por nombres de servicio en
+  # newsproject-net (nodo1..nodo4:8090) vía la variable PEERS.
+  # ------------------------------------------------------------------
+  nodo1:
+    build: ./consenso
+    container_name: newsproject-nodo1
+    restart: unless-stopped
+    networks: [newsproject-net]
+    environment:
+      NODE_ID: "1"
+      PEERS: "1=http://nodo1:8090,2=http://nodo2:8090,3=http://nodo3:8090,4=http://nodo4:8090"
+    ports:
+      - "9101:8090"
+
+  nodo2:
+    build: ./consenso
+    container_name: newsproject-nodo2
+    restart: unless-stopped
+    networks: [newsproject-net]
+    environment:
+      NODE_ID: "2"
+      PEERS: "1=http://nodo1:8090,2=http://nodo2:8090,3=http://nodo3:8090,4=http://nodo4:8090"
+    ports:
+      - "9102:8090"
+
+  nodo3:
+    build: ./consenso
+    container_name: newsproject-nodo3
+    restart: unless-stopped
+    networks: [newsproject-net]
+    environment:
+      NODE_ID: "3"
+      PEERS: "1=http://nodo1:8090,2=http://nodo2:8090,3=http://nodo3:8090,4=http://nodo4:8090"
+    ports:
+      - "9103:8090"
+
+  nodo4:
+    build: ./consenso
+    container_name: newsproject-nodo4
+    restart: unless-stopped
+    networks: [newsproject-net]
+    environment:
+      NODE_ID: "4"
+      PEERS: "1=http://nodo1:8090,2=http://nodo2:8090,3=http://nodo3:8090,4=http://nodo4:8090"
+    ports:
+      - "9104:8090"
+
 volumes:
   rabbitmq_data:
   ingesta_data:
