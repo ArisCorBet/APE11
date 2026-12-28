@@ -1,0 +1,7 @@
+ronda,etiqueta,esperado,votos_coordinador,decision,decisiones_locales,consenso_honestos,consistente,contradictorios,duracion_ms
+"1","f1","SI","SI,SI,SI,SI","APROBADA","APROBADA,APROBADA,APROBADA,APROBADA","True","False","2","63"
+"2","f1","NO","NO,SI,NO,NO","RECHAZADA","RECHAZADA,RECHAZADA,RECHAZADA,RECHAZADA","True","False","2","58"
+"3","f1","SI","SI,SI,SI,SI","APROBADA","APROBADA,APROBADA,APROBADA,APROBADA","True","False","2","57"
+"4","f1","NO","NO,SI,NO,NO","RECHAZADA","RECHAZADA,RECHAZADA,RECHAZADA,RECHAZADA","True","False","2","61"
+"5","f1","SI","SI,SI,SI,SI","APROBADA","APROBADA,APROBADA,APROBADA,APROBADA","True","False","2","61"
+"6","f1","NO","NO,SI,NO,NO","RECHAZADA","RECHAZADA,RECHAZADA,RECHAZADA,RECHAZADA","True","False","2","61"
